@@ -1,0 +1,98 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Meeting Minutes Summarizer</title>
+<style>
+  :root { --primary:#1F3A5F; --accent:#2E86AB; --bg:#F5F7FA; --border:#D7DEE5; }
+  * { box-sizing: border-box; }
+  body { font-family: -apple-system, Segoe UI, Roboto, Arial, sans-serif; background: var(--bg);
+         margin:0; display:flex; align-items:center; justify-content:center; min-height:100vh; }
+  .card { background:#fff; padding:40px; border-radius:12px; box-shadow:0 4px 20px rgba(0,0,0,.08);
+          width:100%; max-width:440px; }
+  h1 { color: var(--primary); font-size:1.4rem; margin:0 0 6px; }
+  p.sub { color:#6B7280; font-size:.9rem; margin:0 0 24px; }
+  .drop { border:2px dashed var(--border); border-radius:8px; padding:28px; text-align:center;
+          color:#6B7280; cursor:pointer; transition:.2s; }
+  .drop:hover, .drop.drag { border-color: var(--accent); background:#F0F6FA; }
+  input[type=file] { display:none; }
+  #filename { margin-top:10px; font-size:.85rem; color:var(--primary); font-weight:600; }
+  button { width:100%; margin-top:20px; padding:12px; background:var(--primary); color:#fff;
+           border:none; border-radius:8px; font-size:1rem; cursor:pointer; transition:.2s; }
+  button:hover:not(:disabled) { background:var(--accent); }
+  button:disabled { opacity:.6; cursor:not-allowed; }
+  #status { margin-top:14px; font-size:.85rem; text-align:center; min-height:1.2em; }
+  #status.error { color:#C0392B; }
+  #status.ok { color:#1E8449; }
+</style>
+</head>
+<body>
+  <div class="card">
+    <h1>Meeting Minutes Summarizer</h1>
+    <p class="sub">Upload a transcript (.pdf, .docx, .txt) and get a polished AI-generated PDF report.</p>
+    <label class="drop" id="dropZone">
+      <div id="dropText">Click or drag a file here</div>
+      <div id="filename"></div>
+      <input type="file" id="fileInput" accept=".pdf,.docx,.txt">
+    </label>
+    <button id="submitBtn" disabled>Generate Report</button>
+    <div id="status"></div>
+  </div>
+
+<script>
+const dropZone = document.getElementById('dropZone');
+const fileInput = document.getElementById('fileInput');
+const filenameEl = document.getElementById('filename');
+const submitBtn = document.getElementById('submitBtn');
+const statusEl = document.getElementById('status');
+let selectedFile = null;
+
+dropZone.addEventListener('click', () => fileInput.click());
+['dragover','dragenter'].forEach(evt => dropZone.addEventListener(evt, e => { e.preventDefault(); dropZone.classList.add('drag'); }));
+['dragleave','drop'].forEach(evt => dropZone.addEventListener(evt, e => { e.preventDefault(); dropZone.classList.remove('drag'); }));
+dropZone.addEventListener('drop', e => { if (e.dataTransfer.files.length) setFile(e.dataTransfer.files[0]); });
+fileInput.addEventListener('change', () => { if (fileInput.files.length) setFile(fileInput.files[0]); });
+
+function setFile(file) {
+  selectedFile = file;
+  filenameEl.textContent = file.name;
+  submitBtn.disabled = false;
+  statusEl.textContent = '';
+}
+
+submitBtn.addEventListener('click', async () => {
+  if (!selectedFile) return;
+  submitBtn.disabled = true;
+  statusEl.className = '';
+  statusEl.textContent = 'Generating summary… this can take up to a minute.';
+
+  const formData = new FormData();
+  formData.append('file', selectedFile);
+
+  try {
+    const res = await fetch('/api/summarize', { method: 'POST', body: formData });
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({ error: 'Something went wrong.' }));
+      throw new Error(err.error || 'Something went wrong.');
+    }
+    const blob = await res.blob();
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = 'meeting_minutes_summary.pdf';
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    statusEl.className = 'ok';
+    statusEl.textContent = 'Done! Your PDF has downloaded.';
+  } catch (e) {
+    statusEl.className = 'error';
+    statusEl.textContent = e.message;
+  } finally {
+    submitBtn.disabled = false;
+  }
+});
+</script>
+</body>
+</html>
