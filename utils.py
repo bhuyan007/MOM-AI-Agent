@@ -2,8 +2,10 @@
 import os
 import io
 import json
+import time
 from google import genai
 from google.genai import types
+from google.genai.errors import APIError
 from pypdf import PdfReader
 from docx import Document
 from reportlab.lib.pagesizes import A4
@@ -15,7 +17,12 @@ from reportlab.platypus import (
     SimpleDocTemplate, Paragraph, Spacer, Table, TableStyle, HRFlowable
 )
 
-MODEL_NAME = "gemini-flash-latest"  # always resolves to latest GA Gemini Flash
+# Tried in order; each is retried with backoff, then we fall through to the next model.
+MODEL_CANDIDATES = ["gemini-flash-latest", "gemini-2.5-flash"]
+RETRYABLE_CODES = {429, 500, 503}
+MAX_RETRIES_PER_MODEL = 3
+BASE_BACKOFF_SECONDS = 2
+
 SECTIONS = ["executive_summary", "action_items", "key_decisions", "risks", "deadlines"]
 
 PALETTE = {
@@ -82,17 +89,33 @@ def summarize_transcript(transcript: str) -> dict:
         raise SummarizationError("Transcript text is empty or too short to summarize.")
 
     client = genai.Client(api_key=api_key)
-    try:
-        response = client.models.generate_content(
-            model=MODEL_NAME,
-            contents=_build_prompt(transcript),
-            config=types.GenerateContentConfig(
-                temperature=0.2,
-                response_mime_type="application/json",
-            ),
-        )
-    except Exception as e:
-        raise SummarizationError(f"Gemini API call failed: {e}") from e
+    prompt = _build_prompt(transcript)
+    config = types.GenerateContentConfig(temperature=0.2, response_mime_type="application/json")
+
+    response = None
+    last_error = None
+    for model in MODEL_CANDIDATES:
+        for attempt in range(1, MAX_RETRIES_PER_MODEL + 1):
+            try:
+                response = client.models.generate_content(model=model, contents=prompt, config=config)
+                last_error = None
+                break
+            except APIError as e:
+                last_error = e
+                if e.code in RETRYABLE_CODES and attempt < MAX_RETRIES_PER_MODEL:
+                    time.sleep(BASE_BACKOFF_SECONDS * (2 ** (attempt - 1)))  # 2s, 4s, ...
+                    continue
+                break  # non-retryable, or out of attempts on this model -> try next model
+            except Exception as e:
+                last_error = e
+                break
+        if response is not None:
+            break
+
+    if response is None:
+        raise SummarizationError(
+            f"Gemini API call failed after retries across {MODEL_CANDIDATES}: {last_error}"
+        ) from last_error
 
     raw = (response.text or "").strip()
     raw = raw.removeprefix("```json").removeprefix("```").removesuffix("```").strip()
