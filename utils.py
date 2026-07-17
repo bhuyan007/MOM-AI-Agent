@@ -2,7 +2,9 @@
 import os
 import io
 import json
+import re
 import time
+from collections import Counter
 from google import genai
 from google.genai import types
 from google.genai.errors import APIError
@@ -17,8 +19,12 @@ from reportlab.platypus import (
     SimpleDocTemplate, Paragraph, Spacer, Table, TableStyle, HRFlowable
 )
 
-# Tried in order; each is retried with backoff, then we fall through to the next model.
-MODEL_CANDIDATES = ["gemini-flash-latest", "gemini-2.5-flash"]
+# Preferred order if available; the actual candidate list is discovered live from the API
+# (see _discover_models) so deprecated/renamed models never hard-fail the pipeline.
+PREFERRED_MODEL_ORDER = [
+    "gemini-flash-latest", "gemini-2.5-flash", "gemini-2.0-flash",
+    "gemini-pro-latest", "gemini-2.5-pro",
+]
 RETRYABLE_CODES = {429, 500, 503}
 MAX_RETRIES_PER_MODEL = 3
 BASE_BACKOFF_SECONDS = 2
@@ -80,21 +86,46 @@ def _build_prompt(transcript: str) -> str:
     )
 
 
+def _discover_models(client) -> list:
+    """Ask the API which models this key can actually use for generateContent, ranked
+    by our preference order, with any other discovered flash/pro models appended."""
+    try:
+        available = set()
+        for m in client.models.list():
+            name = m.name.replace("models/", "") if m.name else ""
+            actions = getattr(m, "supported_actions", None) or []
+            if name and "generateContent" in actions:
+                available.add(name)
+    except Exception:
+        available = set()
+
+    if not available:
+        return list(PREFERRED_MODEL_ORDER)  # discovery failed -> fall back to static guesses
+
+    ranked = [m for m in PREFERRED_MODEL_ORDER if m in available]
+    extras = sorted(m for m in available if m not in ranked and ("flash" in m or "pro" in m))
+    return ranked + extras
+
+
 def summarize_transcript(transcript: str) -> dict:
-    """Call Gemini Flash to produce a structured JSON summary of the transcript."""
-    api_key = os.environ.get("GOOGLE_API_KEY")
-    if not api_key:
-        raise SummarizationError("GOOGLE_API_KEY environment variable is not set.")
+    """Call Gemini to produce a structured JSON summary of the transcript.
+    Tries every available Gemini model in order; if all fail, falls back to a local
+    rule-based extractive summarizer so a report is always produced."""
     if not transcript or len(transcript.strip()) < 20:
         raise SummarizationError("Transcript text is empty or too short to summarize.")
+
+    api_key = os.environ.get("GOOGLE_API_KEY")
+    if not api_key:
+        return _fallback_summarize(transcript, reason="GOOGLE_API_KEY is not set")
 
     client = genai.Client(api_key=api_key)
     prompt = _build_prompt(transcript)
     config = types.GenerateContentConfig(temperature=0.2, response_mime_type="application/json")
+    candidates = _discover_models(client)
 
     response = None
     last_error = None
-    for model in MODEL_CANDIDATES:
+    for model in candidates:
         for attempt in range(1, MAX_RETRIES_PER_MODEL + 1):
             try:
                 response = client.models.generate_content(model=model, contents=prompt, config=config)
@@ -105,7 +136,7 @@ def summarize_transcript(transcript: str) -> dict:
                 if e.code in RETRYABLE_CODES and attempt < MAX_RETRIES_PER_MODEL:
                     time.sleep(BASE_BACKOFF_SECONDS * (2 ** (attempt - 1)))  # 2s, 4s, ...
                     continue
-                break  # non-retryable, or out of attempts on this model -> try next model
+                break  # non-retryable (e.g. 404 deprecated model), or exhausted -> next model
             except Exception as e:
                 last_error = e
                 break
@@ -113,21 +144,105 @@ def summarize_transcript(transcript: str) -> dict:
             break
 
     if response is None:
-        raise SummarizationError(
-            f"Gemini API call failed after retries across {MODEL_CANDIDATES}: {last_error}"
-        ) from last_error
+        return _fallback_summarize(transcript, reason=str(last_error))
 
-    raw = (response.text or "").strip()
-    raw = raw.removeprefix("```json").removeprefix("```").removesuffix("```").strip()
     try:
+        raw = (response.text or "").strip()
+        raw = raw.removeprefix("```json").removeprefix("```").removesuffix("```").strip()
         data = json.loads(raw)
-    except json.JSONDecodeError as e:
-        raise SummarizationError(f"Gemini returned invalid JSON: {e}") from e
+    except (json.JSONDecodeError, AttributeError) as e:
+        return _fallback_summarize(transcript, reason=f"Gemini returned invalid JSON: {e}")
 
     for key in SECTIONS:
         data.setdefault(key, [] if key != "executive_summary" else "No summary available.")
     data.setdefault("title", "Meeting Minutes Summary")
+    data["generated_by"] = "ai"
     return data
+
+
+# ---------------------------------------------------------------------------
+# Local fallback summarizer — zero external dependencies, always succeeds.
+# Used only if no Gemini model is reachable, so the pipeline never dead-ends.
+# ---------------------------------------------------------------------------
+_STOPWORDS = set(
+    "a an the and or but if then so to of in on for with at by from as is are was were "
+    "be been being this that these those it its we our you your they their he she his her "
+    "will would can could should shall may might not no do does did have has had i".split()
+)
+_ACTION_VERBS = r"(will|to|should|must|need(?:s)? to|going to|please|action|follow up|follow-up)"
+_OWNER_RE = re.compile(r"^([A-Z][a-zA-Z]+)\s*[:\-–]")
+_DEADLINE_RE = re.compile(
+    r"\b(by|before|due|on)\s+((?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.?\s*\d{1,2}(?:st|nd|rd|th)?"
+    r"(?:,?\s*\d{4})?|\d{1,2}/\d{1,2}(?:/\d{2,4})?|\d{4}-\d{2}-\d{2}|next\s+\w+|monday|tuesday|wednesday|"
+    r"thursday|friday|saturday|sunday|end of (?:day|week|month|quarter))",
+    re.IGNORECASE,
+)
+_DECISION_RE = re.compile(r"\b(decided|agreed|approved|confirmed|finalized|resolved)\b", re.IGNORECASE)
+_RISK_RE = re.compile(r"\b(risk|concern|issue|blocker|delay|problem|challenge)\b", re.IGNORECASE)
+_ACTION_RE = re.compile(_ACTION_VERBS, re.IGNORECASE)
+
+
+def _split_sentences(text: str) -> list:
+    text = re.sub(r"\s+", " ", text).strip()
+    return [s.strip() for s in re.split(r"(?<=[.!?])\s+", text) if len(s.strip()) > 8]
+
+
+def _top_keywords(sentences: list, n: int = 8) -> set:
+    words = re.findall(r"[a-zA-Z]{4,}", " ".join(sentences).lower())
+    freq = Counter(w for w in words if w not in _STOPWORDS)
+    return {w for w, _ in freq.most_common(n)}
+
+
+def _score_sentence(sentence: str, keywords: set, position: int, total: int) -> float:
+    words = set(re.findall(r"[a-zA-Z]{4,}", sentence.lower()))
+    keyword_score = len(words & keywords)
+    position_bonus = 1.0 if position < 3 or position >= total - 2 else 0.0
+    length_penalty = 0.5 if len(sentence.split()) > 40 else 0.0
+    return keyword_score + position_bonus - length_penalty
+
+
+def _fallback_summarize(transcript: str, reason: str = "") -> dict:
+    """Extractive, rule-based summary built with plain Python (no AI call). Always succeeds."""
+    sentences = _split_sentences(transcript)
+    if not sentences:
+        sentences = [transcript.strip()[:300]]
+
+    keywords = _top_keywords(sentences)
+    scored = sorted(
+        ((i, s, _score_sentence(s, keywords, i, len(sentences))) for i, s in enumerate(sentences)),
+        key=lambda x: x[2], reverse=True,
+    )
+    top_sentences = [s for _, s, _ in sorted(scored[:5], key=lambda x: x[0])]
+    executive_summary = " ".join(top_sentences) or "Automated fallback summary: unable to extract key sentences."
+
+    action_items, key_decisions, risks, deadlines = [], [], [], []
+    for s in sentences:
+        if _ACTION_RE.search(s):
+            owner_match = _OWNER_RE.match(s)
+            owner = owner_match.group(1) if owner_match else "Unassigned"
+            due_match = _DEADLINE_RE.search(s)
+            action_items.append({"owner": owner, "task": s, "due": due_match.group(0) if due_match else "TBD"})
+        if _DECISION_RE.search(s):
+            key_decisions.append(s)
+        if _RISK_RE.search(s):
+            risks.append(s)
+        due_match = _DEADLINE_RE.search(s)
+        if due_match:
+            deadlines.append({"item": s, "date": due_match.group(0)})
+
+    return {
+        "title": "Meeting Minutes Summary (Automated Fallback)",
+        "executive_summary": executive_summary,
+        "action_items": action_items[:15],
+        "key_decisions": key_decisions[:15] or ["No explicit decisions detected by the automated summarizer."],
+        "risks": risks[:15] or ["No explicit risks detected by the automated summarizer."],
+        "deadlines": deadlines[:15],
+        "generated_by": "fallback",
+        "fallback_reason": reason,
+    }
+
+
+
 
 
 def _styles():
@@ -174,9 +289,14 @@ def build_pdf(summary: dict) -> bytes:
     doc = SimpleDocTemplate(buf, pagesize=A4, topMargin=22 * mm, bottomMargin=18 * mm,
                              leftMargin=18 * mm, rightMargin=18 * mm)
     styles = _styles()
+    is_fallback = summary.get("generated_by") == "fallback"
+    subtitle = (
+        "Automated Report (generated without AI — Gemini was unavailable)"
+        if is_fallback else "AI-Generated Meeting Report"
+    )
     story = [
         Paragraph(summary.get("title", "Meeting Minutes Summary"), styles["H1Corp"]),
-        Paragraph("AI-Generated Meeting Report", styles["MetaCorp"]),
+        Paragraph(subtitle, styles["MetaCorp"]),
         Spacer(1, 8),
         HRFlowable(width="100%", thickness=1.2, color=PALETTE["accent"]),
         Spacer(1, 10),
